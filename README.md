@@ -6,6 +6,7 @@ Plan running routes in the browser: generate loops of a chosen distance, or buil
 - **Editing:** tap the map to add a point, tap the line to insert one, drag to move, tap a point to remove it.
 - **Elevation:** profile and estimated climb.
 - **Strava history:** import a Strava export zip (or GPX, TCX, FIT files) to see past runs, get typical distances and favour new streets. Runs are stored only in your browser.
+- **Links from a training log:** `#plan=12&terrain=hilly` opens the planner with 12 km and hillier terrain filled in, from your last start point. Terrain can be `any`, `flat` or `hilly`.
 - **GPX export** and shareable links. A link contains the route's start point.
 
 ## Run it

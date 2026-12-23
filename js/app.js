@@ -102,6 +102,7 @@ async function refresh() {
   cancelJob();
   const me = (job = new AbortController());
   state.loops = [];
+  if (state.points.length) { settings.start = state.points[0]; saveSettings(); }
   const pts = state.closed && state.points.length > 1 ? [...state.points, state.points[0]] : state.points;
   if (pts.length < 2) {
     Object.assign(state, { current: null, pending: false });
@@ -291,8 +292,27 @@ function readHash() {
     return { points: pts, closed: m[1] === 'loop', hilliness: m[3] || 'any' };
   } catch { return null; }
 }
-// Opening a shared link in a tab that already has the planner only changes the hash.
-addEventListener('hashchange', () => { const change = readHash(); if (change) edit(change); });
+
+/**
+ * Fill the form from a "#plan=12&terrain=hilly" link (distance in km), as sent by a training log.
+ * Starts from the current or last used start point. Returns false if the URL is not such a link.
+ */
+function openPlan() {
+  const m = /^#plan=(\d+(?:\.\d+)?)(?:&terrain=(any|flat|hilly))?$/.exec(location.hash);
+  if (!m) return false;
+  const metres = Number(m[1]) * 1000, start = state.points[0] || settings.start;
+  setDistance(metres);
+  $('hills').value = m[2] || 'any';
+  if (start) setStart(start); else refresh();
+  say(`Planned run: ${fmtDist(metres)}. ${start ? 'Generate loops from your last start point, or set a new one.' : 'Set a start point, then generate loops.'}`);
+  return true;
+}
+// Opening a link in a tab that already has the planner only changes the hash.
+addEventListener('hashchange', () => {
+  if (openPlan()) return;
+  const change = readHash();
+  if (change) edit(change);
+});
 
 // --- Controls ---
 function setStart(p) {
@@ -470,5 +490,7 @@ $('showPast').onchange = () => ($('showPast').checked ? past.addTo(map) : past.r
 $('unit').value = settings.unit;
 setDistance(settings.metres || (settings.unit === 'mi' ? 3 * MI : 5000));
 await showHistory();
-Object.assign(state, readHash());
-refresh();
+if (!openPlan()) {
+  Object.assign(state, readHash());
+  refresh();
+}
