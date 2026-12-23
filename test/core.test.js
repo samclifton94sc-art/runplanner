@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { gzipSync, zipSync, strToU8 } from '../vendor/fflate/browser.js';
 import * as geo from '../js/geo.js';
-import { parseRoute } from '../js/router.js';
+import { parseRoute, route } from '../js/router.js';
 import { generate, trimSpurs } from '../js/loops.js';
 import { toGpx } from '../js/gpx.js';
 import { parseCsv, parseFit, parseGpx, readFiles, suggestions } from '../js/history.js';
@@ -18,7 +18,7 @@ const fakeRoute = (factor = 1.3, calls = []) => async (points) => {
     const mid = geo.destination([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], 45, (d / 2) * Math.sqrt(factor ** 2 - 1));
     return { shape: geo.encodePolyline([a, mid, b], 6), elevation: [10, 30, 10], elevation_interval: 30 };
   });
-  return parseRoute({ trip: { legs } });
+  return parseRoute(legs);
 };
 
 test('distance, destination and polyline round trip', () => {
@@ -81,12 +81,49 @@ test('generate hits the target distance across street layouts', async () => {
   }
 });
 
+test('a failed retry keeps the loop already found', async () => {
+  const router = fakeRoute(1.05); // too short at first, so a second try is needed
+  let calls = 0;
+  const flaky = async (pts) => {
+    if (calls++ % 2) throw Object.assign(new Error('failed'), { noRoute: calls % 4 === 0 });
+    return router(pts);
+  };
+  const loops = await generate(flaky, HOME, 10000, { hilliness: 'flat', offset: 0 });
+  assert.equal(loops.length, 4);
+  assert.equal(loops[0].hilliness, 'flat');
+});
+
+test('long routes are split into requests of at most 10 locations', async (t) => {
+  const pts = Array.from({ length: 12 }, (_, i) => geo.destination(HOME, 0, i * 100));
+  const sizes = [];
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    const at = JSON.parse(body).locations.map((l) => [l.lat, l.lon]);
+    sizes.push(at.length);
+    const legs = at.slice(1).map((b, i) => ({ shape: geo.encodePolyline([at[i], b], 6) }));
+    return Response.json({ trip: { legs } });
+  });
+  const r = await route(pts);
+  assert.deepEqual(sizes, [10, 3]);
+  assert.equal(r.legStarts.length, 11);
+  near(r.distance, 1100, 1);
+  await route(pts.with(11, HOME));
+  assert.deepEqual(sizes, [10, 3, 3], 'the unchanged part is not requested again');
+});
+
 test('GPX export round trips and escapes the name', async () => {
   const r = await fakeRoute()([HOME, geo.destination(HOME, 0, 500), HOME]);
   const xml = toGpx(r, 'A & <B>');
   assert.ok(xml.includes('A &#38; &#60;B&#62;') && xml.includes('<ele>'));
   assert.equal(parseGpx(xml).coords.length, r.coords.length);
   assert.equal(parseGpx(xml).sport, 'run');
+});
+
+test('zip without activities.csv uses each file, and virtual runs are skipped', async () => {
+  const track = (type) => strToU8(`<gpx><trk><type>${type}</type><trkpt lat="51.5" lon="-0.1"/><trkpt lat="51.51" lon="-0.1"/></trk></gpx>`);
+  const load = async (files) => (await readFiles([new File([zipSync(files)], 'x.zip')])).runs.length;
+  assert.equal(await load({ 'a.gpx': track('running'), 'b.gpx': track('cycling') }), 1);
+  const csv = strToU8('Activity Date,Activity Type,Filename\n,Virtual Run,activities/1.gpx\n,Run,activities/2.gpx\n');
+  assert.equal(await load({ 'activities.csv': csv, 'activities/1.gpx': track('running'), 'activities/2.gpx': track('running') }), 1);
 });
 
 test('CSV handles quotes, commas and newlines', () => {

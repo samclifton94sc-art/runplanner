@@ -2,6 +2,9 @@
 // then resize the circle until the routed distance matches the target.
 import { destination, distance, repeatedShare } from './geo.js';
 
+/** How willing the router is to use hills, for each terrain choice. */
+export const HILLS = { flat: 0, any: 0.5, hilly: 1 };
+
 const same = (a, b) => distance(a, b) < 2;
 
 export function circlePoints(start, bearing, circumference, clockwise = true) {
@@ -37,18 +40,32 @@ export async function makeLoop(route, start, target, { bearing, clockwise, hills
   const off = (r) => Math.abs(r.distance - target);
   for (let i = 0; i < tries; i++) {
     const raw = [start, ...circlePoints(start, bearing, size, clockwise), start];
-    const result = await route(raw, { hills, signal });
+    let result;
+    try {
+      result = await route(raw, { hills, signal });
+    } catch (e) {
+      if (signal?.aborted || !best) throw e;
+      break; // keep the loop we already have
+    }
     const { points, saved } = trimSpurs(result, raw);
     const length = result.distance - saved;
     if (!(length > 0)) break;
-    const guess = { distance: length, result, points, saved };
+    const guess = { distance: length, result, raw, points, saved };
     if (!best || off(guess) < off(best)) best = guess;
     if (off(best) <= target * tolerance) break;
     size *= Math.min(2, Math.max(0.4, target / length));
   }
   if (!best) return null;
-  const result = best.saved > 20 ? await route(best.points, { hills, signal }) : best.result;
-  return { ...result, points: best.points.slice(0, -1), repeated: repeatedShare(result.coords) };
+  let { result, points } = best;
+  if (best.saved > 20) {
+    try {
+      result = await route(points, { hills, signal });
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      points = best.raw;
+    }
+  }
+  return { ...result, points: points.slice(0, -1), repeated: repeatedShare(result.coords) };
 }
 
 /** Lower is better. `hilliness`: 'flat' | 'any' | 'hilly'. */
@@ -64,7 +81,7 @@ export function score(loop, target, { hilliness, preferNew }) {
 /** Make several loops in different directions, reporting each as it is found. */
 export async function generate(route, start, target, opts) {
   const { count = 4, offset = Math.random() * 360, onLoop, signal } = opts;
-  const hills = { flat: 0, any: 0.5, hilly: 1 }[opts.hilliness];
+  const hills = HILLS[opts.hilliness];
   const loops = [];
   let failure = null;
   for (let i = 0; i < count; i++) {
@@ -74,6 +91,7 @@ export async function generate(route, start, target, opts) {
       });
       // Water or missing paths can make a direction unusable; drop wildly wrong loops.
       if (!loop || Math.abs(loop.distance - target) > target * 0.3) continue;
+      loop.hilliness = opts.hilliness;
       loop.familiar = opts.coverage?.share(loop.coords) ?? 0;
       loop.score = score(loop, target, opts);
       loops.push(loop);

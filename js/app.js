@@ -1,14 +1,23 @@
 import * as L from '../vendor/leaflet/leaflet-src.esm.js';
 import { Coverage, decodePolyline, elevationAt, encodePolyline } from './geo.js';
 import { findPlaces, route } from './router.js';
-import { generate } from './loops.js';
+import { generate, HILLS } from './loops.js';
 import { toGpx } from './gpx.js';
 import { clearRuns, loadRuns, readFiles, saveRuns, suggestions } from './history.js';
 
 const $ = (id) => document.getElementById(id);
 const MI = 1609.344;
+const MAX_METRES = 100000; // the routing server refuses longer routes
+const MAX_POINTS = 50;
+const HINT = 'Drag a point to move it, tap it to remove it, or tap the line to add one.';
 
-const state = { points: [], closed: true, current: null, loops: [], undo: [], runs: [], coverage: null };
+const state = {
+  points: [], closed: true, hilliness: 'any', // the route as planned; saved in the URL
+  current: null, // the last routed result
+  pending: false, // true while `current` is out of date with `points`
+  loops: [], autoPick: false, // autoPick: generation may still switch to a better loop
+  undo: [], runs: [], coverage: null,
+};
 let job = null; // AbortController for the request in progress
 
 // --- Settings and units ---
@@ -25,15 +34,15 @@ const elev = (m) => (settings.unit === 'mi' ? m * 3.28084 : m);
 const fmtElev = (m) => `${Math.round(elev(m))} ${settings.unit === 'mi' ? 'ft' : 'm'}`;
 
 // --- Map ---
-const map = L.map('map', { preferCanvas: true });
+const map = L.map('map', { preferCanvas: true, doubleClickZoom: false, worldCopyJump: true });
 map.setView(settings.view?.c || [51.505, -0.11], settings.view?.z || 13);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, routing by <a href="https://valhalla.github.io/valhalla/">Valhalla</a> / FOSSGIS',
 }).addTo(map);
+const toPoint = (latlng) => { const { lat, lng } = latlng.wrap(); return [lat, lng]; };
 map.on('moveend', () => {
-  const c = map.getCenter();
-  settings.view = { c: [c.lat, c.lng], z: map.getZoom() };
+  settings.view = { c: toPoint(map.getCenter()), z: map.getZoom() };
   saveSettings();
 });
 new ResizeObserver(() => map.invalidateSize()).observe($('map'));
@@ -44,7 +53,11 @@ const pins = L.layerGroup().addTo(map);
 const svg = L.svg(); // route lines need reliable hit-testing above the canvas of past runs
 const cursor = L.circleMarker([0, 0], { renderer: svg, radius: 6, color: '#fff', weight: 2, fillColor: '#6a4ce2', fillOpacity: 1, interactive: false });
 
-map.on('click', (e) => addPoint([e.latlng.lat, e.latlng.lng]));
+// Drop the second half of a double-click, which would undo or repeat the first.
+map.getContainer().addEventListener('click', (e) => {
+  if (e.detail > 1 && !e.target.closest('.leaflet-control')) e.stopImmediatePropagation();
+}, true);
+map.on('click', (e) => addPoint(toPoint(e.latlng)));
 
 // --- Status ---
 function say(text = '', error = false) {
@@ -53,43 +66,65 @@ function say(text = '', error = false) {
 }
 
 // --- Editing ---
-function edit(change, { keepLoops = false } = {}) {
-  state.undo.push({ points: state.points, closed: state.closed });
+function remember() {
+  const { points, closed, hilliness } = state;
+  state.undo.push({ points, closed, hilliness });
   if (state.undo.length > 50) state.undo.shift();
-  change();
-  if (!keepLoops) state.loops = [];
+}
+
+function edit(change) {
+  remember();
+  Object.assign(state, change);
   return refresh();
 }
 
-function addPoint(p) {
-  edit(() => { state.points = [...state.points, p]; });
+function addPoint(p, at = state.points.length) {
+  if (state.points.length >= MAX_POINTS) { say(`A route can have up to ${MAX_POINTS} points. Remove one to add another.`, true); return; }
+  edit({ points: state.points.toSpliced(at, 0, p) });
 }
 
-/** Route through the current points and redraw. */
-async function refresh() {
+/** Stop whatever is being routed, generated or located. */
+function cancelJob() {
   job?.abort();
-  const me = (job = new AbortController());
   $('go').disabled = false;
+}
+
+/** Report that a job failed, unless something newer took over. */
+async function fail(me, message) {
+  if (me.signal.aborted) return;
+  // The job may have cut off the routing of an edit; finish that before reporting.
+  if (state.pending && !await refresh()) return;
+  say(message, true);
+}
+
+/** Route through the current points and redraw. Resolves to false if something newer took over. */
+async function refresh() {
+  cancelJob();
+  const me = (job = new AbortController());
+  state.loops = [];
   const pts = state.closed && state.points.length > 1 ? [...state.points, state.points[0]] : state.points;
   if (pts.length < 2) {
-    state.current = null;
+    Object.assign(state, { current: null, pending: false });
     say(pts.length ? 'Start set. Generate loops, or tap the map to add points.' : 'Tap the map or search to set a start point.');
     draw();
-    return;
+    return true;
   }
-  drawPins();
+  state.pending = true;
+  draw();
   say('Finding route…');
   try {
-    const r = await route(pts, { signal: me.signal });
-    if (me.signal.aborted) return;
+    const r = await route(pts, { hills: HILLS[state.hilliness], signal: me.signal });
+    if (me.signal.aborted) return false;
     state.current = r;
-    say('Drag a point to move it, tap it to remove it, or tap the line to add one.');
+    say(HINT);
   } catch (e) {
-    if (me.signal.aborted) return;
+    if (me.signal.aborted) return false;
     state.current = null;
     say(e.message, true);
   }
+  state.pending = false;
   draw();
+  return true;
 }
 
 function legAt(latlng) {
@@ -110,8 +145,8 @@ function legAt(latlng) {
 
 function insertOnLine(e) {
   L.DomEvent.stopPropagation(e);
-  const i = legAt(e.latlng) + 1;
-  edit(() => { state.points = state.points.toSpliced(i, 0, [e.latlng.lat, e.latlng.lng]); });
+  if (state.pending) return; // the line no longer matches the points
+  addPoint(toPoint(e.latlng), legAt(e.latlng) + 1);
 }
 
 // --- Drawing ---
@@ -126,13 +161,14 @@ function draw({ fit = false } = {}) {
   }
   if (r) {
     L.polyline(r.coords, { color: '#fff', weight: 8, interactive: false, renderer: svg }).addTo(lines);
-    L.polyline(r.coords, { color: '#6a4ce2', weight: 4, interactive: false, renderer: svg }).addTo(lines);
+    L.polyline(r.coords, { color: '#6a4ce2', weight: 4, opacity: state.pending ? 0.4 : 1, interactive: false, renderer: svg }).addTo(lines);
     L.polyline(r.coords, { opacity: 0, weight: 26, renderer: svg }).on('click', insertOnLine).addTo(lines);
     if (fit) map.fitBounds(L.latLngBounds(r.coords), { padding: [30, 30] });
   }
   drawPins();
   drawOptions();
-  drawRoute();
+  if (r !== shown) drawRoute();
+  $('gpx').disabled = state.pending;
   $('undo').disabled = !state.undo.length;
   $('reverse').disabled = state.points.length < 2;
   $('clear').disabled = !state.points.length;
@@ -147,11 +183,9 @@ function drawPins() {
     const icon = L.divIcon({ className: i ? 'pin' : 'pin start', html: i ? String(i) : 'S', iconSize: [size, size] });
     const name = i ? `Point ${i}` : 'Start';
     L.marker(p, { icon, draggable: true, autoPan: true, title: name, alt: name })
-      .on('click', () => edit(() => { state.points = state.points.toSpliced(i, 1); }))
-      .on('dragend', (e) => {
-        const { lat, lng } = e.target.getLatLng();
-        edit(() => { state.points = state.points.with(i, [lat, lng]); });
-      })
+      .on('click', () => edit({ points: state.points.toSpliced(i, 1) }))
+      .on('dragstart', cancelJob) // a redraw would drop the pin mid-drag; dragend routes again
+      .on('dragend', (e) => edit({ points: state.points.with(i, toPoint(e.target.getLatLng())) }))
       .addTo(pins);
   });
 }
@@ -171,21 +205,21 @@ function drawOptions() {
   }));
 }
 
+function useLoop(loop) {
+  Object.assign(state, { points: loop.points, closed: true, hilliness: loop.hilliness, current: loop, pending: false });
+}
+
+/** Pick a loop from the list. Any generation still running carries on. */
 function choose(loop) {
-  job?.abort();
-  $('go').disabled = false;
-  if (loop !== state.current) {
-    state.undo.push({ points: state.points, closed: state.closed });
-    state.points = loop.points;
-    state.closed = true;
-    state.current = loop;
-  }
-  say('Drag a point to move it, tap it to remove it, or tap the line to add one.');
+  if (loop !== state.current) { remember(); useLoop(loop); }
+  state.autoPick = false;
+  if (!$('go').disabled) { cancelJob(); say(HINT); }
   draw({ fit: true });
 }
 
+let shown; // the route on display in the panel
 function drawRoute() {
-  const r = state.current;
+  const r = shown = state.current;
   $('route').hidden = !r;
   if (!r) return;
   const stats = [['Distance', fmtDist(r.distance)], ['Climb (est.)', r.profile.length ? fmtElev(r.gain) : 'n/a']];
@@ -241,25 +275,29 @@ function drawProfile(r) {
 
 // --- URL: the route lives in the hash, so links and reloads restore it ---
 function writeHash() {
-  const hash = state.points.length ? `#${state.closed ? 'loop' : 'line'}=${encodeURIComponent(encodePolyline(state.points))}` : '';
+  const kind = state.closed ? 'loop' : 'line';
+  const terrain = state.hilliness === 'any' ? '' : `&terrain=${state.hilliness}`;
+  const hash = state.points.length ? `#${kind}=${encodeURIComponent(encodePolyline(state.points))}${terrain}` : '';
   history.replaceState(null, '', location.pathname + location.search + hash);
 }
+/** The route in the URL as { points, closed, hilliness }, or null. Moves the map to it. */
 function readHash() {
-  const m = /^#(loop|line)=(.+)$/.exec(location.hash);
-  if (!m) return false;
+  const m = /^#(loop|line)=([^&]+)(?:&terrain=(flat|hilly))?$/.exec(location.hash);
+  if (!m) return null;
   try {
     const pts = decodePolyline(decodeURIComponent(m[2]), 5);
-    if (!pts.length || pts.length > 50 || !pts.every(([a, o]) => Math.abs(a) <= 90 && Math.abs(o) <= 180)) return false;
-    state.points = pts;
-    state.closed = m[1] === 'loop';
-    return true;
-  } catch { return false; }
+    if (!pts.length || pts.length > MAX_POINTS || !pts.every(([a, o]) => Math.abs(a) <= 90 && Math.abs(o) <= 180)) return null;
+    map.fitBounds(L.latLngBounds(pts), { padding: [40, 40], maxZoom: 15 });
+    return { points: pts, closed: m[1] === 'loop', hilliness: m[3] || 'any' };
+  } catch { return null; }
 }
+// Opening a shared link in a tab that already has the planner only changes the hash.
+addEventListener('hashchange', () => { const change = readHash(); if (change) edit(change); });
 
 // --- Controls ---
 function setStart(p) {
   map.setView(p, Math.max(map.getZoom(), 14));
-  edit(() => { state.points = [p]; });
+  edit({ points: [p], hilliness: 'any' });
 }
 
 $('search').onsubmit = async (e) => {
@@ -284,9 +322,11 @@ $('search').onsubmit = async (e) => {
 $('locate').onclick = () => {
   if (!navigator.geolocation) { say('This browser cannot share your location.', true); return; }
   say('Finding your location…');
+  cancelJob();
+  const me = (job = new AbortController()); // so that any later edit supersedes this
   navigator.geolocation.getCurrentPosition(
-    ({ coords }) => setStart([coords.latitude, coords.longitude]),
-    () => say('Could not get your location. Allow location access, or tap the map.', true),
+    ({ coords }) => me.signal.aborted || setStart([coords.latitude, coords.longitude]),
+    () => fail(me, 'Could not get your location. Allow location access, or tap the map.'),
     { enableHighAccuracy: true, timeout: 15000 },
   );
 };
@@ -297,12 +337,13 @@ $('gen').onsubmit = async (e) => {
   const target = Number($('dist').value) * perUnit();
   settings.metres = target;
   saveSettings();
-  job?.abort();
+  cancelJob();
   const me = (job = new AbortController());
   const start = state.points[0];
+  Object.assign(state, { loops: [], autoPick: true });
+  draw();
   $('go').disabled = true;
   say('Finding loops, about 15 seconds…');
-  let picked = null;
   try {
     const loops = await generate(route, start, target, {
       hilliness: $('hills').value,
@@ -310,19 +351,18 @@ $('gen').onsubmit = async (e) => {
       coverage: state.coverage,
       signal: me.signal,
       onLoop: (list) => {
-        if (!picked) state.undo.push({ points: state.points, closed: state.closed });
-        const fit = picked !== list[0];
-        picked = list[0];
+        if (!state.loops.length) remember();
         state.loops = list;
-        Object.assign(state, { points: picked.points, closed: true, current: picked });
-        draw({ fit });
+        const better = state.autoPick && state.current !== list[0];
+        if (better) useLoop(list[0]);
+        draw({ fit: better });
       },
     });
     if (me.signal.aborted) return;
-    if (!loops.length) say('No loop close to that distance from here. Try another distance or start point.', true);
+    if (!loops.length) await fail(me, 'No loop close to that distance from here. Try another distance or start point.');
     else say(`${loops.length} ${loops.length === 1 ? 'loop' : 'loops'}, best match first. Generate again for different ones.`);
   } catch (err) {
-    if (!me.signal.aborted) say(err.message, true);
+    await fail(me, err.message);
   } finally {
     if (job === me) $('go').disabled = false;
   }
@@ -337,18 +377,21 @@ $('unit').onchange = () => {
   drawOptions();
   drawRoute();
 };
-const setDistance = (m) => { $('dist').value = (m / perUnit()).toFixed(1); };
+function setDistance(m) {
+  $('dist').max = Math.floor((MAX_METRES / perUnit()) * 10) / 10;
+  $('dist').value = (Math.min(m, MAX_METRES) / perUnit()).toFixed(1);
+}
 
 $('undo').onclick = () => {
-  Object.assign(state, state.undo.pop(), { loops: [] });
+  Object.assign(state, state.undo.pop());
   refresh();
 };
-$('reverse').onclick = () => edit(() => {
+$('reverse').onclick = () => {
   const [s, ...rest] = state.points;
-  state.points = state.closed ? [s, ...rest.reverse()] : [s, ...rest].reverse();
-});
-$('clear').onclick = () => edit(() => { state.points = []; });
-$('closed').onchange = () => edit(() => { state.closed = $('closed').checked; });
+  edit({ points: state.closed ? [s, ...rest.reverse()] : [s, ...rest].reverse() });
+};
+$('clear').onclick = () => edit({ points: [], hilliness: 'any' });
+$('closed').onchange = () => edit({ closed: $('closed').checked });
 
 $('gpx').onclick = async () => {
   const name = `Run ${fmtDist(state.current.distance)}`;
@@ -427,5 +470,5 @@ $('showPast').onchange = () => ($('showPast').checked ? past.addTo(map) : past.r
 $('unit').value = settings.unit;
 setDistance(settings.metres || (settings.unit === 'mi' ? 3 * MI : 5000));
 await showHistory();
-if (readHash()) map.fitBounds(L.latLngBounds(state.points), { padding: [40, 40], maxZoom: 15 });
+Object.assign(state, readHash());
 refresh();

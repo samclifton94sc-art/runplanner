@@ -3,6 +3,7 @@
 import { gunzipSync, unzipSync } from '../vendor/fflate/browser.js';
 import { cumulative, encodePolyline, resample } from './geo.js';
 
+const isRun = (type) => /run/i.test(type) && !/virtual/i.test(type); // virtual runs have made-up GPS
 const text = (bytes) => new TextDecoder().decode(bytes);
 
 export function parseGpx(xml) {
@@ -12,7 +13,7 @@ export function parseGpx(xml) {
     if (lat && lon) coords.push([Number(lat[1]), Number(lon[1])]);
   }
   const type = /<trk>[\s\S]*?<type>([^<]*)<\/type>/.exec(xml)?.[1]?.trim();
-  const sport = !type ? null : /run|^9$/i.test(type) ? 'run' : 'other';
+  const sport = !type ? null : isRun(type) || type === '9' ? 'run' : 'other';
   return { coords, sport, time: Date.parse(/<time>([^<]+)/.exec(xml)?.[1]) || null };
 }
 
@@ -21,7 +22,7 @@ export function parseTcx(xml) {
     .map((m) => [Number(m[1]), Number(m[2])]);
   const sport = /<Activity\s+Sport="([^"]*)"/.exec(xml)?.[1];
   return {
-    coords, sport: !sport ? null : /run/i.test(sport) ? 'run' : 'other',
+    coords, sport: !sport ? null : isRun(sport) ? 'run' : 'other',
     time: Date.parse(/<Id>([^<]+)/.exec(xml)?.[1]) || null,
   };
 }
@@ -89,7 +90,7 @@ export function parseCsv(str) {
 
 /** Map of filename -> { type, time } from Strava's activities.csv. */
 export function readIndex(csv) {
-  const [head, ...rows] = parseCsv(csv.replace(/^\uFEFF/, ''));
+  const [head = [], ...rows] = parseCsv(csv.replace(/^\uFEFF/, ''));
   const col = (name) => head.indexOf(name);
   const file = col('Filename'), type = col('Activity Type'), date = col('Activity Date');
   const index = new Map();
@@ -107,7 +108,7 @@ export function readTrack(name, bytes, meta) {
   if (gz) bytes = gunzipSync(bytes);
   const kind = ext.toLowerCase();
   const t = kind === 'fit' ? parseFit(bytes) : kind === 'gpx' ? parseGpx(text(bytes)) : parseTcx(text(bytes));
-  if (meta ? !/run/i.test(meta.type) : t.sport === 'other') return null;
+  if (meta ? !isRun(meta.type) : t.sport === 'other') return null;
   const coords = t.coords.filter(([a, o]) => Number.isFinite(a) && Number.isFinite(o) && (a || o));
   if (coords.length < 2) return null; // treadmill or no GPS
   const time = meta?.time ?? t.time, metres = Math.round(cumulative(coords).at(-1));
@@ -132,7 +133,7 @@ export async function readFiles(files, onProgress) {
     });
     const index = readIndex(text(Object.values(csv)[0] ?? new Uint8Array()));
     const metaFor = (n) => index.get(n) ?? index.get(n.slice(n.lastIndexOf('activities/')));
-    const wanted = names.filter((n) => { const m = metaFor(n); return !m || /run/i.test(m.type); });
+    const wanted = names.filter((n) => { const m = metaFor(n); return !m || isRun(m.type); });
     for (let i = 0; i < wanted.length; i += 25) {
       const batch = new Set(wanted.slice(i, i + 25));
       const data = unzipSync(bytes, { filter: (f) => batch.has(f.name) });
